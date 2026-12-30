@@ -11,6 +11,14 @@ const FALLBACK_RATES: Record<string, number> = {
   GBX: 0.3015,
 };
 
+const YAHOO_SYMBOLS: Record<string, string> = {
+  SXR8: "SXR8.DE",
+  VWCE: "VWCE.DE",
+  EUNL: "EUNL.DE",
+  QDVE: "QDVE.DE",
+  SSLN: "SSLN.L",
+};
+
 async function fetchCnbRates() {
   try {
     const res = await fetch(CNB_DAILY_URL, { next: { revalidate: 21600 } });
@@ -42,6 +50,7 @@ async function fetchCnbRates() {
 
 export async function GET(req: NextRequest) {
   const rawTicker = req.nextUrl.searchParams.get("ticker")?.trim().toUpperCase() ?? "";
+  const priceOnly = req.nextUrl.searchParams.get("priceOnly") === "1";
   const cnb = await fetchCnbRates();
 
   if (!rawTicker) {
@@ -58,7 +67,7 @@ export async function GET(req: NextRequest) {
         ? "ETH-USD"
         : rawTicker === "SOL"
           ? "SOL-USD"
-          : rawTicker;
+          : YAHOO_SYMBOLS[rawTicker] ?? rawTicker;
 
   try {
     const [chartRes, searchRes] = await Promise.all([
@@ -71,18 +80,19 @@ export async function GET(req: NextRequest) {
           next: { revalidate: 120 },
         }
       ),
-      fetch(
-        `https://query1.finance.yahoo.com/v1/finance/search?q=${encodeURIComponent(
-          yahooSymbol
-        )}&newsCount=3&quotesCount=1`,
-        {
-          headers: { "User-Agent": "Mozilla/5.0" },
-          next: { revalidate: 300 },
-        }
-      ),
+      priceOnly ? Promise.resolve(null) : fetch(
+          `https://query1.finance.yahoo.com/v1/finance/search?q=${encodeURIComponent(
+            yahooSymbol
+          )}&newsCount=3&quotesCount=1`,
+          {
+            headers: { "User-Agent": "Mozilla/5.0" },
+            next: { revalidate: 300 },
+          }
+        ),
     ]);
 
     let currentPrice: number | null = null;
+    let priceTimestamp: number | null = null;
     let monthHigh: number | null = null;
     let monthLow: number | null = null;
     let currency = "USD";
@@ -110,8 +120,12 @@ export async function GET(req: NextRequest) {
       if (meta?.regularMarketPrice) {
         currentPrice = Number(Number(meta.regularMarketPrice).toFixed(2));
       }
+      if (typeof meta?.regularMarketTime === "number") {
+        priceTimestamp = meta.regularMarketTime;
+      }
       if (meta?.currency) {
-        currency = String(meta.currency).toUpperCase();
+        const marketCurrency = String(meta.currency).toUpperCase();
+        currency = marketCurrency === "GBP" && yahooSymbol.endsWith(".L") ? "GBX" : marketCurrency;
       }
       if (String(meta?.instrumentType || "").toUpperCase() === "ETF") {
         assetType = "etf";
@@ -149,7 +163,7 @@ export async function GET(req: NextRequest) {
     let companyName = rawTicker;
     let headlines: { title: string; publisher: string }[] = [];
 
-    if (searchRes.ok) {
+    if (searchRes?.ok) {
       const searchData = await searchRes.json();
       const firstQuote = searchData?.quotes?.[0];
       if (firstQuote?.shortname || firstQuote?.longname) {
@@ -170,6 +184,7 @@ export async function GET(req: NextRequest) {
       assetType,
       currency,
       currentPrice,
+      priceTimestamp,
       monthHigh,
       monthLow,
       sentiment,
@@ -185,6 +200,7 @@ export async function GET(req: NextRequest) {
       assetType: "stock",
       currency: "USD",
       currentPrice: null,
+      priceTimestamp: null,
       monthHigh: null,
       monthLow: null,
       sentiment: "neutral",

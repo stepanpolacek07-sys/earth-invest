@@ -77,14 +77,32 @@ const STORAGE_KEYS = {
   TRADES: "earth_invest_trades_v2",
   TRADING_DEPOSIT: "earth_invest_trading_deposit_v2",
   BROKER_CFG: "earth_invest_broker_cfg_v2",
+  DEMO_DATA: "earth_invest_demo_data_v1",
 };
 
-function enrichHolding(h: any, fxRates: Record<string, number>) {
-  const rate = fxRates[h.currency] ?? 23.85;
-  const valueCzk = Number((h.quantity * h.currentPriceNative * rate).toFixed(2));
-  const investedCzk = Number((h.quantity * h.avgPriceNative * rate).toFixed(2));
+type LiveQuote = { price: number; currency: string; timestamp: number | null };
+type BrokerSnapshot = {
+  environment: "demo" | "live";
+  fetchedAt: string;
+  account: unknown;
+  portfolio: unknown;
+  orders: unknown;
+};
+
+function enrichHolding(h: any, fxRates: Record<string, number>, quote?: LiveQuote) {
+  const currentPriceNative = quote?.price ?? h.currentPriceNative;
+  const currency = quote?.currency ?? h.currency;
+  const rate = fxRates[currency] ?? (currency === "CZK" ? 1 : 23.85);
+  const valueCzk = Number((h.quantity * currentPriceNative * rate).toFixed(2));
+  const investedCzk = Number((h.quantity * h.avgPriceNative * (fxRates[h.currency] ?? 23.85)).toFixed(2));
   const pnlCzk = Number((valueCzk - investedCzk).toFixed(2));
-  return { ...h, valueCzk, investedCzk, pnlCzk };
+  return { ...h, currency, currentPriceNative, priceTimestamp: quote?.timestamp ?? null, valueCzk, investedCzk, pnlCzk };
+}
+
+function tradePnlAtPrice(trade: any, price: number, currency: string, fxRates: Record<string, number>) {
+  const directionSign = trade.direction === "LONG" ? 1 : -1;
+  const fx = fxRates[currency] ?? (currency === "CZK" ? 1 : 23.85);
+  return Math.round((price - trade.entryPrice) * trade.quantity * directionSign * fx);
 }
 
 function calculateAllocationSplit(investValueCzk: number, tradingEquityCzk: number, targetInvestPct = 65) {
@@ -261,7 +279,36 @@ export default function App() {
   const [riskPct, setRiskPct] = useState<number>(1.5);
   const [sizingMode, setSizingMode] = useState<"risk" | "amount">("amount");
   const [targetAmountCzk, setTargetAmountCzk] = useState<string>("500");
-  const [livePrices, setLivePrices] = useState<Record<string, number>>({});
+  const [livePrices, setLivePrices] = useState<Record<string, LiveQuote>>({});
+  const [exitPrices, setExitPrices] = useState<Record<string, string>>({});
+  const [quoteErrors, setQuoteErrors] = useState<Record<string, string>>({});
+  const [refreshingQuotes, setRefreshingQuotes] = useState(false);
+  const [quoteRefreshKey, setQuoteRefreshKey] = useState(0);
+  const [lastQuoteRefresh, setLastQuoteRefresh] = useState<number | null>(null);
+  const [isDemoData, setIsDemoData] = useState(true);
+  const [storageReady, setStorageReady] = useState(false);
+  const [brokerSnapshot, setBrokerSnapshot] = useState<BrokerSnapshot | null>(null);
+  const [brokerLoading, setBrokerLoading] = useState(false);
+  const [brokerError, setBrokerError] = useState<string | null>(null);
+
+  useEffect(() => {
+    try {
+      const savedHoldings = window.localStorage.getItem(STORAGE_KEYS.HOLDINGS);
+      const savedTrades = window.localStorage.getItem(STORAGE_KEYS.TRADES);
+      const savedCash = window.localStorage.getItem(STORAGE_KEYS.CASH_RESERVE);
+      const savedDeposit = window.localStorage.getItem(STORAGE_KEYS.TRADING_DEPOSIT);
+      const savedDemoData = window.localStorage.getItem(STORAGE_KEYS.DEMO_DATA);
+      if (savedHoldings) setRawHoldings(JSON.parse(savedHoldings));
+      if (savedTrades) setTrades(JSON.parse(savedTrades));
+      if (savedCash) setCashReserveCzk(Number(JSON.parse(savedCash)));
+      if (savedDeposit) setBaseTradingDepositCzk(Number(JSON.parse(savedDeposit)));
+      if (savedDemoData !== null) setIsDemoData(savedDemoData === "true");
+    } catch {
+      // Ponechat výchozí ukázková data při poškozeném localStorage.
+    } finally {
+      setStorageReady(true);
+    }
+  }, []);
 
   useEffect(() => {
     fetch("/api/quote")
@@ -273,29 +320,112 @@ export default function App() {
       .catch(() => {});
   }, []);
 
-  const holdings = useMemo(() => rawHoldings.map((h) => enrichHolding(h, fxRates)), [rawHoldings, fxRates]);
+  useEffect(() => {
+    if (!storageReady) return;
+    window.localStorage.setItem(STORAGE_KEYS.HOLDINGS, JSON.stringify(rawHoldings));
+  }, [rawHoldings, storageReady]);
+  useEffect(() => {
+    if (!storageReady) return;
+    window.localStorage.setItem(STORAGE_KEYS.TRADES, JSON.stringify(trades));
+  }, [trades, storageReady]);
+  useEffect(() => {
+    if (!storageReady) return;
+    window.localStorage.setItem(STORAGE_KEYS.CASH_RESERVE, JSON.stringify(cashReserveCzk));
+  }, [cashReserveCzk, storageReady]);
+  useEffect(() => {
+    if (!storageReady) return;
+    window.localStorage.setItem(STORAGE_KEYS.TRADING_DEPOSIT, JSON.stringify(baseTradingDepositCzk));
+  }, [baseTradingDepositCzk, storageReady]);
+  useEffect(() => {
+    if (!storageReady) return;
+    window.localStorage.setItem(STORAGE_KEYS.DEMO_DATA, String(isDemoData));
+  }, [isDemoData, storageReady]);
+
+  const openTrades = trades.filter((t) => t.status === "OPEN");
+  const closedTrades = trades.filter((t) => t.status === "CLOSED");
+  const quoteTickers = useMemo(
+    () => Array.from(new Set([selectedTicker, ...rawHoldings.map((h) => h.ticker), ...openTrades.map((t) => t.ticker)])).filter(Boolean).sort(),
+    [selectedTicker, rawHoldings, openTrades.map((t) => t.ticker).join(",")]
+  );
+  const quoteTickerKey = quoteTickers.join(",");
+
+  useEffect(() => {
+    if (!quoteTickerKey) return;
+    let cancelled = false;
+    const refresh = async () => {
+      setRefreshingQuotes(true);
+      const results = await Promise.all(quoteTickers.map(async (symbol) => {
+        try {
+          const response = await fetch(`/api/quote?ticker=${encodeURIComponent(symbol)}&priceOnly=1`);
+          if (!response.ok) throw new Error(`HTTP ${response.status}`);
+          const data = await response.json();
+          if (!Number.isFinite(data?.currentPrice) || data.currentPrice <= 0) {
+            throw new Error("Poslední cena není dostupná");
+          }
+          const quote: LiveQuote = {
+            price: Number(data.currentPrice),
+            currency: String(data.currency || "USD").toUpperCase(),
+            timestamp: typeof data.priceTimestamp === "number" ? data.priceTimestamp : null,
+          };
+          return { symbol, quote };
+        } catch (error) {
+          return { symbol, error: error instanceof Error ? error.message : "Neznámá chyba" };
+        }
+      }));
+      if (!cancelled) {
+        const successful = results.filter((result): result is { symbol: string; quote: LiveQuote } => "quote" in result);
+        const failures = results.filter((result): result is { symbol: string; error: string } => "error" in result);
+        if (successful.length) {
+          setLivePrices((current) => ({ ...current, ...Object.fromEntries(successful.map(({ symbol, quote }) => [symbol, quote])) }));
+        }
+        setQuoteErrors(Object.fromEntries(failures.map(({ symbol, error }) => [symbol, error])));
+        setLastQuoteRefresh(Date.now());
+        setRefreshingQuotes(false);
+      }
+    };
+    void refresh();
+    const timer = window.setInterval(() => void refresh(), 120_000);
+    return () => {
+      cancelled = true;
+      window.clearInterval(timer);
+    };
+  }, [quoteTickerKey, quoteRefreshKey]);
+
+  const holdings = useMemo(() => rawHoldings.map((h) => enrichHolding(h, fxRates, livePrices[h.ticker])), [rawHoldings, fxRates, livePrices]);
   const investValueCzk = useMemo(() => Number((holdings.reduce((s, h) => s + h.valueCzk, 0) + cashReserveCzk).toFixed(2)), [holdings, cashReserveCzk]);
   const tradingKpis = useMemo(() => calculateTradingKpis(trades, baseTradingDepositCzk, fxRates), [trades, baseTradingDepositCzk, fxRates]);
-  const tradingEquityCzk = Math.max(0, baseTradingDepositCzk + tradingKpis.realizedPnlCzk);
+  const openPnlCzk = openTrades.reduce((sum, trade) => {
+    const quote = livePrices[trade.ticker];
+    if (!quote) return sum;
+    return sum + tradePnlAtPrice(trade, quote.price, quote.currency, fxRates);
+  }, 0);
+  const unpricedOpenTradeCount = openTrades.filter((trade) => !livePrices[trade.ticker]).length;
+  const tradingEquityCzk = Math.max(0, baseTradingDepositCzk + tradingKpis.realizedPnlCzk + openPnlCzk);
   const portfolioHeat = useMemo(() => calculatePortfolioHeat(trades, tradingEquityCzk, fxRates), [trades, tradingEquityCzk, fxRates]);
   const allocation = useMemo(() => calculateAllocationSplit(investValueCzk, tradingEquityCzk, 65), [investValueCzk, tradingEquityCzk]);
   const plan = useMemo(() => calculatePositionPlan({ direction, currency, entryPrice: Number(entryPrice) || 0, stopLossPrice: Number(stopLossPrice) || 0, takeProfitPrice: Number(takeProfitPrice) || 0, riskPct, sizingMode, targetAmountCzk: Number(targetAmountCzk) || 0, tradingAccountCzk: tradingEquityCzk, fxRates }), [direction, currency, entryPrice, stopLossPrice, takeProfitPrice, riskPct, sizingMode, targetAmountCzk, tradingEquityCzk, fxRates]);
 
   const activePreset = PRESET_ASSETS.find((p) => p.ticker === selectedTicker) ?? PRESET_ASSETS[0];
-  const openTrades = trades.filter((t) => t.status === "OPEN");
-  const closedTrades = trades.filter((t) => t.status === "CLOSED");
+  const activePresetQuote = livePrices[activePreset.ticker];
+  const activePresetPrice = activePresetQuote?.price ?? activePreset.priceNative;
+  const activePresetCurrency = activePresetQuote?.currency ?? activePreset.currency;
 
   const handleLoadLiveBtc = async () => {
     try {
-      const res = await fetch("/api/quote?ticker=BTC");
+      const res = await fetch("/api/quote?ticker=BTC&priceOnly=1");
+      if (!res.ok) throw new Error(`HTTP ${res.status}`);
       const data = await res.json();
-      const price = data?.currentPrice ?? 95000;
-      setLivePrices((p) => ({ ...p, BTC: price }));
+      if (!Number.isFinite(data?.currentPrice) || data.currentPrice <= 0) {
+        setStatusBanner("Aktuální cena BTC není dostupná. Zadej vstup ručně.");
+        return;
+      }
+      const price = Number(data.currentPrice);
+      setLivePrices((p) => ({ ...p, BTC: { price, currency: data.currency || "USD", timestamp: data.priceTimestamp ?? null } }));
       setTicker("BTC");
       setEntryPrice(String(price));
       setStopLossPrice(String(Number((price * 0.975).toFixed(2))));
       setTakeProfitPrice(String(Number((price * 1.06).toFixed(2))));
-      setStatusBanner(`Živá cena BTC načtena: ${price} USD (kurz ČNB ${fxDate}).`);
+      setStatusBanner(`Poslední dostupná cena BTC načtena: ${price} ${data.currency || "USD"}.`);
     } catch {
       setStatusBanner("Nepodařilo se načíst živou cenu BTC.");
     }
@@ -333,148 +463,376 @@ export default function App() {
     setStatusBanner(`Obchod ${t.ticker} uzavřen (${pnlCzk >= 0 ? "+" : ""}${pnlCzk} Kč).`);
   };
 
+  const handleBuyPreset = () => {
+    const quantity = Number(orderShares);
+    if (!Number.isFinite(quantity) || quantity <= 0) {
+      setStatusBanner("Zadej kladný počet kusů.");
+      return;
+    }
+    if (!activePresetQuote) {
+      setStatusBanner(`Cena ${activePreset.ticker} není dostupná, nákup nelze zaúčtovat.`);
+      return;
+    }
+    const fx = fxRates[activePresetCurrency] ?? (activePresetCurrency === "CZK" ? 1 : undefined);
+    if (fx === undefined) {
+      setStatusBanner(`Chybí kurz pro měnu ${activePresetCurrency}.`);
+      return;
+    }
+    const cost = quantity * activePresetPrice * fx;
+    if (cost > cashReserveCzk) {
+      setStatusBanner("Na nákup není dostatek hotovosti.");
+      return;
+    }
+    setCashReserveCzk((cash) => cash - cost);
+    setRawHoldings((current) => {
+      const existing = current.find((holding) => holding.ticker === activePreset.ticker);
+      if (existing) {
+        return current.map((holding) => {
+          if (holding.ticker !== activePreset.ticker) return holding;
+          const totalQuantity = holding.quantity + quantity;
+          const avgPriceNative = ((holding.quantity * holding.avgPriceNative) + (quantity * activePresetPrice)) / totalQuantity;
+          return { ...holding, quantity: totalQuantity, avgPriceNative, currentPriceNative: activePresetPrice, currency: activePresetCurrency };
+        });
+      }
+      return [...current, {
+        id: `${activePreset.ticker.toLowerCase()}-${Date.now()}`,
+        ticker: activePreset.ticker,
+        name: activePreset.name,
+        assetType: activePreset.assetType,
+        layer: activePreset.layer,
+        role: activePreset.role,
+        currency: activePresetCurrency,
+        quantity,
+        avgPriceNative: activePresetPrice,
+        currentPriceNative: activePresetPrice,
+        targetWeightPct: activePreset.targetWeightPct,
+        plainNote: activePreset.plainNote,
+      }];
+    });
+    setStatusBanner(`Simulovaný nákup ${quantity} ks ${activePreset.ticker} za ${cost.toLocaleString("cs-CZ")} Kč. Broker není propojen.`);
+  };
+
+  const handleExportTrades = () => {
+    const header = "ticker,direction,status,quantity,entry,stop,take_profit,exit,pnl_czk,opened,closed";
+    const rows = trades.map((t) => [
+      t.ticker, t.direction, t.status, t.quantity, t.entryPrice, t.stopLoss, t.takeProfit,
+      t.exitPrice ?? "", t.pnlCzk, t.openedAt, t.closedAt ?? "",
+    ].join(","));
+    const url = URL.createObjectURL(new Blob([[header, ...rows].join("\n")], { type: "text/csv;charset=utf-8" }));
+    const link = document.createElement("a");
+    link.href = url;
+    link.download = "earth-invest-trades.csv";
+    link.click();
+    URL.revokeObjectURL(url);
+  };
+
+  const handleClearDemoData = () => {
+    if (!window.confirm("Odebrat všechna předvyplněná ukázková data a začít s prázdnou evidencí?")) return;
+    setRawHoldings([]);
+    setTrades([]);
+    setCashReserveCzk(0);
+    setBaseTradingDepositCzk(0);
+    setIsDemoData(false);
+    setStatusBanner("Ukázková data byla odstraněna. Evidence zůstává pouze v tomto prohlížeči.");
+  };
+
+  const handleSyncBroker = async () => {
+    setBrokerLoading(true);
+    setBrokerError(null);
+    try {
+      const response = await fetch("/api/broker", { cache: "no-store" });
+      const data = await response.json();
+      if (!response.ok) throw new Error(data?.error || `Chyba serveru (${response.status}).`);
+      setBrokerSnapshot(data as BrokerSnapshot);
+    } catch (error) {
+      setBrokerError(error instanceof Error ? error.message : "Propojení s Trading 212 se nezdařilo.");
+      setBrokerSnapshot(null);
+    } finally {
+      setBrokerLoading(false);
+    }
+  };
+
   return (
-    <div className="min-h-screen bg-[#0D1310] text-[#EAE2D3] p-4 md:p-8 font-sans">
+    <div className="min-h-screen bg-[#EEF1EA] text-[#1F3028] p-4 md:p-8 font-sans">
       <div className="max-w-5xl mx-auto space-y-6 pb-20">
-        <header className="flex flex-wrap items-center justify-between gap-3 border-b border-[#24352D] pb-4">
+        <header className="flex flex-wrap items-center justify-between gap-3 rounded-2xl border border-[#D8E1D6] bg-white/80 px-4 py-3 shadow-sm">
           <div className="flex items-center gap-2.5">
-            <span className="h-3 w-3 rounded-full bg-[#7FB088]" />
+            <span className="h-3 w-3 rounded-full bg-[#557B62]" />
             <h1 className="text-2xl font-bold">Earth Invest</h1>
-            <span className="text-xs px-2.5 py-0.5 rounded-full bg-[#15201B] text-[#9BB0A5] border border-[#24352D]">
+            <span className="text-xs px-2.5 py-0.5 rounded-full bg-[#EDF3E9] text-[#718078] border border-[#D8E1D6]">
               65 % Investice · 35 % Trading · {fxDate}
             </span>
           </div>
           <div className="flex gap-2">
-            <button onClick={() => setActiveBucket("invest")} className={`px-4 py-2 rounded-xl text-xs font-bold ${activeBucket === "invest" ? "bg-[#7FB088] text-[#0D1310]" : "bg-[#15201B] text-[#9BB0A5]"}`}>
+            <button onClick={() => setActiveBucket("invest")} className={`px-4 py-2 rounded-xl text-xs font-bold ${activeBucket === "invest" ? "bg-[#7FB088] text-[#F8FAF5]" : "bg-[#FFFFFF] text-[#718078]"}`}>
               65 % Investice
             </button>
-            <button onClick={() => setActiveBucket("trading")} className={`px-4 py-2 rounded-xl text-xs font-bold ${activeBucket === "trading" ? "bg-[#D48C5E] text-[#0D1310]" : "bg-[#15201B] text-[#9BB0A5]"}`}>
+            <button onClick={() => setActiveBucket("trading")} className={`px-4 py-2 rounded-xl text-xs font-bold ${activeBucket === "trading" ? "bg-[#D48C5E] text-[#F8FAF5]" : "bg-[#FFFFFF] text-[#718078]"}`}>
               35 % Trading ({openTrades.length})
+            </button>
+          </div>
+          <div className="flex w-full items-center justify-between gap-3 border-t border-[#E7EBE4] pt-2 text-[11px] text-[#718078]">
+            <span>
+              Zdroj: Yahoo Finance · poslední dostupné ceny
+              {lastQuoteRefresh ? ` · načteno ${new Date(lastQuoteRefresh).toLocaleTimeString("cs-CZ")}` : ""}
+            </span>
+            <button
+              onClick={() => setQuoteRefreshKey((key) => key + 1)}
+              disabled={refreshingQuotes}
+              className="flex items-center gap-1 rounded-lg border border-[#D8E1D6] bg-white px-2.5 py-1.5 font-bold text-[#557B62] disabled:opacity-50"
+            >
+              <RefreshCw size={13} className={refreshingQuotes ? "animate-spin" : ""} />
+              {refreshingQuotes ? "Načítám" : "Obnovit ceny"}
             </button>
           </div>
         </header>
 
+        <section className="flex flex-wrap items-center justify-between gap-3 rounded-xl border border-[#E6D8C8] bg-[#FBF4EA] px-4 py-3 text-xs text-[#795A42]">
+          <div>
+            <strong>{isDemoData ? "UKÁZKOVÁ DATA" : "MÍSTNÍ EVIDENCE"} · Bez propojení s brokerem.</strong>
+            <span className="ml-1">Obchody a nákupy pouze simuluje; změny se ukládají jen v tomto prohlížeči.</span>
+          </div>
+          {isDemoData && (
+            <button onClick={handleClearDemoData} className="rounded-lg border border-[#D8B99D] px-2.5 py-1.5 font-bold">
+              Odstranit ukázková data
+            </button>
+          )}
+        </section>
+
         {statusBanner && (
-          <div className="bg-[#15201B] border border-[#7FB088]/40 px-4 py-3 rounded-xl flex justify-between text-xs">
+          <div className="bg-[#FFFFFF] border border-[#7FB088]/40 px-4 py-3 rounded-xl flex justify-between text-xs">
             <span>{statusBanner}</span>
-            <button onClick={() => setStatusBanner(null)} className="text-[#9BB0A5]">Zavřít</button>
+            <button onClick={() => setStatusBanner(null)} className="text-[#718078]">Zavřít</button>
           </div>
         )}
 
-        <section className="bg-[#15201B] border border-[#24352D] rounded-2xl p-5 space-y-3">
+        <section className="bg-[#FFFFFF] border border-[#D8E1D6] rounded-2xl p-5 space-y-3">
           <div className="flex justify-between items-baseline">
             <div>
-              <div className="text-xs text-[#9BB0A5] uppercase">Celkový kapitál</div>
+              <div className="text-xs text-[#718078] uppercase">Celkový kapitál</div>
               <div className="text-3xl font-bold">{allocation.totalCapitalCzk.toLocaleString("cs-CZ")} Kč</div>
             </div>
-            <div className="text-xs text-[#9BB0A5]">
+            <div className="text-xs text-[#718078]">
               Investice {allocation.actualInvestPct} % / Trading {allocation.actualTradingPct} %
             </div>
           </div>
-          <div className="w-full h-3 rounded-full overflow-hidden flex bg-[#0D1310]">
+          <div className="w-full h-3 rounded-full overflow-hidden flex bg-[#F8FAF5]">
             <div style={{ width: `${allocation.actualInvestPct}%` }} className="bg-[#7FB088]" />
             <div style={{ width: `${allocation.actualTradingPct}%` }} className="bg-[#D48C5E]" />
           </div>
         </section>
 
+        <section className="bg-[#FFFFFF] border border-[#D8E1D6] rounded-2xl p-4">
+          <div className="flex flex-wrap items-center justify-between gap-3">
+            <div>
+              <h2 className="font-bold">Trading 212 · pouze pro čtení</h2>
+              <p className="mt-1 text-xs text-[#718078]">
+                Načte účet, portfolio a historii příkazů. Nic neodesílá brokerovi ani nepřepisuje místní evidenci.
+              </p>
+            </div>
+            <button onClick={handleSyncBroker} disabled={brokerLoading} className="flex items-center gap-2 rounded-xl bg-[#557B62] px-3 py-2 text-xs font-bold text-white disabled:opacity-50">
+              <RefreshCw size={14} className={brokerLoading ? "animate-spin" : ""} />
+              {brokerLoading ? "Načítám účet" : "Načíst účet"}
+            </button>
+          </div>
+          {brokerError && <p role="alert" className="mt-3 rounded-lg bg-[#FBF4EA] px-3 py-2 text-xs text-[#795A42]">{brokerError}</p>}
+          {brokerSnapshot && (
+            <div className="mt-3 border-t border-[#E7EBE4] pt-3">
+              <p className="text-xs font-bold text-[#557B62]">
+                Připojeno k {brokerSnapshot.environment === "demo" ? "demo" : "LIVE"} účtu · načteno {new Date(brokerSnapshot.fetchedAt).toLocaleString("cs-CZ")}
+              </p>
+              <div className="mt-2 grid gap-2 md:grid-cols-3">
+                {([
+                  ["Informace o účtu", brokerSnapshot.account],
+                  ["Portfolio", brokerSnapshot.portfolio],
+                  ["Historie příkazů", brokerSnapshot.orders],
+                ] as const).map(([label, value]) => (
+                  <details key={label} className="rounded-lg border border-[#E7EBE4] bg-[#F8FAF5] p-2">
+                    <summary className="cursor-pointer text-xs font-bold">{label}</summary>
+                    <pre className="mt-2 max-h-64 overflow-auto whitespace-pre-wrap break-words text-[10px] text-[#55695E]">{JSON.stringify(value, null, 2)}</pre>
+                  </details>
+                ))}
+              </div>
+            </div>
+          )}
+        </section>
+
         {activeBucket === "invest" ? (
-          <section className="bg-[#15201B] border border-[#24352D] rounded-2xl p-5 space-y-4">
+          <section className="bg-[#FFFFFF] border border-[#D8E1D6] rounded-2xl p-5 space-y-4">
             <div className="flex justify-between items-center">
               <h2 className="font-bold">Investiční jádro (65 %) · Hotovost: {cashReserveCzk.toLocaleString("cs-CZ")} Kč</h2>
               <div className="flex gap-1.5">
                 {PRESET_ASSETS.slice(0, 5).map((p) => (
-                  <button key={p.ticker} onClick={() => setSelectedTicker(p.ticker)} className={`px-2.5 py-1 rounded-lg text-xs border ${selectedTicker === p.ticker ? "border-[#7FB088] bg-[#7FB088]/20" : "border-[#24352D] bg-[#0D1310]"}`}>
+                  <button key={p.ticker} onClick={() => setSelectedTicker(p.ticker)} className={`px-2.5 py-1 rounded-lg text-xs border ${selectedTicker === p.ticker ? "border-[#7FB088] bg-[#7FB088]/20" : "border-[#D8E1D6] bg-[#F8FAF5]"}`}>
                     {p.ticker}
                   </button>
                 ))}
               </div>
             </div>
-            <div className="flex flex-wrap gap-3 items-center bg-[#0D1310] p-4 rounded-xl">
-              <span className="font-bold">{activePreset.name} ({activePreset.priceNative} {activePreset.currency})</span>
-              <input type="number" value={orderShares} onChange={(e) => setOrderShares(e.target.value)} className="w-20 bg-[#15201B] border border-[#24352D] rounded-lg px-2 py-1 text-sm font-bold" />
-              <button onClick={() => {
-                const qty = Number(orderShares) || 0;
-                if (qty <= 0) return;
-                const cost = qty * activePreset.priceNative * (fxRates[activePreset.currency] ?? 23.85);
-                setCashReserveCzk((c) => Math.max(0, c - cost));
-                setRawHoldings((prev) => prev.map((h) => h.ticker === activePreset.ticker ? { ...h, quantity: h.quantity + qty } : h));
-                setStatusBanner(`Nakoupeno ${qty} ks ${activePreset.ticker}.`);
-              }} className="px-4 py-1.5 rounded-lg bg-[#7FB088] text-[#0D1310] text-xs font-bold">
-                Koupit {orderShares} ks
+            <div className="flex flex-wrap gap-3 items-center bg-[#F8FAF5] p-4 rounded-xl">
+              <div className="min-w-[180px] flex-1">
+                <p className="font-bold">{activePreset.name}</p>
+                <p className="text-xs text-[#718078]">
+                  {activePresetQuote
+                    ? `Poslední cena: ${activePresetPrice} ${activePresetCurrency}`
+                    : `Ukázková cena ${activePreset.priceNative} ${activePreset.currency} · čekám na tržní data`}
+                  {quoteErrors[activePreset.ticker] ? ` · ${quoteErrors[activePreset.ticker]}` : ""}
+                </p>
+              </div>
+              <input type="number" value={orderShares} onChange={(e) => setOrderShares(e.target.value)} className="w-20 bg-[#FFFFFF] border border-[#D8E1D6] rounded-lg px-2 py-1 text-sm font-bold" />
+              <button onClick={handleBuyPreset} disabled={!activePresetQuote} className="px-4 py-1.5 rounded-lg bg-[#557B62] text-white text-xs font-bold disabled:cursor-not-allowed disabled:opacity-40">
+                Simulovat nákup
               </button>
             </div>
-            <div className="divide-y divide-[#24352D]">
+            <div className="divide-y divide-[#D8E1D6]">
               {holdings.map((h: any) => (
                 <div key={h.id} className="py-3 flex justify-between text-sm">
-                  <div><strong>{h.name}</strong> ({h.ticker}) · {h.quantity} ks</div>
-                  <div className="font-bold">{h.valueCzk.toLocaleString("cs-CZ")} Kč</div>
+                  <div>
+                    <strong>{h.name}</strong> ({h.ticker}) · {h.quantity} ks
+                    <div className="text-xs text-[#718078]">
+                      {h.currentPriceNative} {h.currency} · P/L {h.pnlCzk >= 0 ? "+" : ""}{h.pnlCzk.toLocaleString("cs-CZ")} Kč
+                      {livePrices[h.ticker]?.timestamp ? ` · cena k ${new Date((livePrices[h.ticker]?.timestamp ?? 0) * 1000).toLocaleString("cs-CZ")}` : " · čas ceny není dostupný"}
+                      {quoteErrors[h.ticker] ? ` · neaktualizováno (${quoteErrors[h.ticker]})` : ""}
+                    </div>
+                  </div>
+                  <div className="flex items-center gap-3">
+                    <div className="font-bold">{h.valueCzk.toLocaleString("cs-CZ")} Kč</div>
+                    <button onClick={() => {
+                      const rawQty = window.prompt(`Kolik ks ${h.ticker} chceš prodat?`, String(h.quantity));
+                      if (!rawQty) return;
+                      const qty = Number(rawQty);
+                      if (!Number.isFinite(qty) || qty <= 0 || qty > h.quantity) {
+                        setStatusBanner("Neplatný počet kusů.");
+                        return;
+                      }
+                      const proceeds = qty * h.currentPriceNative * (fxRates[h.currency] ?? 23.85);
+                      setCashReserveCzk((c) => c + proceeds);
+                      setRawHoldings((prev) => prev.map((x) => x.id === h.id ? { ...x, quantity: x.quantity - qty } : x).filter((x) => x.quantity > 0.000001));
+                      setStatusBanner(`Prodáno ${qty} ks ${h.ticker} za ${proceeds.toLocaleString("cs-CZ")} Kč.`);
+                    }} className="px-2 py-1 rounded-lg border border-[#D8E1D6] text-[#A66A48] text-xs">
+                      Prodat
+                    </button>
+                  </div>
                 </div>
               ))}
             </div>
           </section>
         ) : (
           <div className="space-y-6">
-            <section className="grid grid-cols-2 md:grid-cols-4 gap-3">
-              <div className="bg-[#15201B] border border-[#24352D] rounded-2xl p-4">
-                <div className="text-xs text-[#9BB0A5]">Průměr / měsíc</div>
+            <section className="grid grid-cols-2 md:grid-cols-5 gap-3">
+              <div className="bg-[#FFFFFF] border border-[#D8E1D6] rounded-2xl p-4">
+                <div className="text-xs text-[#718078]">Průměr / měsíc</div>
                 <div className="text-2xl font-bold text-[#7FB088] mt-1">+{tradingKpis.avgMonthlyPct} %</div>
               </div>
-              <div className="bg-[#15201B] border border-[#24352D] rounded-2xl p-4">
-                <div className="text-xs text-[#9BB0A5]">Win Rate</div>
+              <div className="bg-[#FFFFFF] border border-[#D8E1D6] rounded-2xl p-4">
+                <div className="text-xs text-[#718078]">Win Rate</div>
                 <div className="text-2xl font-bold text-[#7FB088] mt-1">{tradingKpis.winRatePct} %</div>
               </div>
-              <div className="bg-[#15201B] border border-[#24352D] rounded-2xl p-4">
-                <div className="text-xs text-[#9BB0A5]">Portfolio Heat</div>
+              <div className="bg-[#FFFFFF] border border-[#D8E1D6] rounded-2xl p-4">
+                <div className="text-xs text-[#718078]">Portfolio Heat</div>
                 <div className="text-2xl font-bold text-[#D48C5E] mt-1">{portfolioHeat.heatPct} %</div>
               </div>
-              <div className="bg-[#15201B] border border-[#24352D] rounded-2xl p-4">
-                <div className="text-xs text-[#9BB0A5]">Profit Factor / Avg R</div>
+              <div className="bg-[#FFFFFF] border border-[#D8E1D6] rounded-2xl p-4">
+                <div className="text-xs text-[#718078]">Profit Factor / Avg R</div>
                 <div className="text-2xl font-bold mt-1">{tradingKpis.profitFactor} / {tradingKpis.avgRMultiple}R</div>
               </div>
+              <div className="bg-[#FFFFFF] border border-[#D8E1D6] rounded-2xl p-4">
+                <div className="text-xs text-[#718078]">Otevřený P&L (odhad)</div>
+                <div className={`text-2xl font-bold mt-1 ${openPnlCzk >= 0 ? "text-[#557B62]" : "text-[#A66A48]"}`}>
+                  {openPnlCzk >= 0 ? "+" : ""}{openPnlCzk.toLocaleString("cs-CZ")} Kč
+                </div>
+              </div>
             </section>
+            {unpricedOpenTradeCount > 0 && (
+              <div className="rounded-xl border border-[#E6D8C8] bg-[#FBF4EA] px-4 py-3 text-xs text-[#795A42]">
+                U {unpricedOpenTradeCount} otevřených pozic není dostupná cena; otevřený P&L a Trading equity jsou proto neúplné.
+              </div>
+            )}
 
-            <section className="bg-[#15201B] border border-[#24352D] rounded-2xl p-5 space-y-4">
+            <section className="bg-[#FFFFFF] border border-[#D8E1D6] rounded-2xl p-5 space-y-4">
               <div className="flex justify-between items-center">
                 <h2 className="font-bold">AI Příprava obchodu & Kalkulačka rizika</h2>
-                <button onClick={handleLoadLiveBtc} className="px-3 py-1.5 rounded-xl bg-[#D48C5E]/20 text-[#D48C5E] text-xs font-bold">
-                  ⚡ Načíst živé BTC (500 Kč)
-                </button>
+                <div className="flex items-center gap-2">
+                  <label className="text-[10px] text-[#718078]">
+                    Základní vklad Trading
+                    <input type="number" min="0" value={baseTradingDepositCzk} onChange={(e) => setBaseTradingDepositCzk(Math.max(0, Number(e.target.value) || 0))} className="ml-2 w-24 bg-white border border-[#D8E1D6] rounded-lg px-2 py-1 text-[#1F3028]" />
+                  </label>
+                  <button onClick={handleLoadLiveBtc} className="px-3 py-1.5 rounded-xl bg-[#F1DFCE] text-[#9A6041] text-xs font-bold">
+                    Načíst živé BTC
+                  </button>
+                </div>
               </div>
-              <div className="grid grid-cols-2 md:grid-cols-5 gap-3 text-xs">
-                <input value={ticker} onChange={(e) => setTicker(e.target.value.toUpperCase())} placeholder="Ticker" className="bg-[#0D1310] border border-[#24352D] rounded-xl px-3 py-2 font-bold" />
-                <input type="number" value={entryPrice} onChange={(e) => setEntryPrice(e.target.value)} placeholder="Vstup" className="bg-[#0D1310] border border-[#24352D] rounded-xl px-3 py-2" />
-                <input type="number" value={stopLossPrice} onChange={(e) => setStopLossPrice(e.target.value)} placeholder="Stop-Loss" className="bg-[#0D1310] border border-[#D48C5E]/50 rounded-xl px-3 py-2" />
-                <input type="number" value={takeProfitPrice} onChange={(e) => setTakeProfitPrice(e.target.value)} placeholder="Take-Profit" className="bg-[#0D1310] border border-[#7FB088]/50 rounded-xl px-3 py-2" />
-                <button onClick={handleOpenTrade} disabled={!plan.isValid} className="bg-[#7FB088] text-[#0D1310] font-bold rounded-xl px-3 py-2 disabled:opacity-40">
+              <div className="grid grid-cols-2 md:grid-cols-6 gap-3 text-xs">
+                <input value={ticker} onChange={(e) => setTicker(e.target.value.toUpperCase())} placeholder="Ticker" className="bg-white border border-[#D8E1D6] rounded-xl px-3 py-2 font-bold" />
+                <select value={direction} onChange={(e) => setDirection(e.target.value as "LONG" | "SHORT")} className="bg-white border border-[#D8E1D6] rounded-xl px-3 py-2">
+                  <option value="LONG">LONG</option>
+                  <option value="SHORT">SHORT</option>
+                </select>
+                <select value={currency} onChange={(e) => setCurrency(e.target.value)} className="bg-white border border-[#D8E1D6] rounded-xl px-3 py-2">
+                  <option>CZK</option><option>USD</option><option>EUR</option><option>GBP</option>
+                </select>
+                <input type="number" value={entryPrice} onChange={(e) => setEntryPrice(e.target.value)} placeholder="Vstup" className="bg-white border border-[#D8E1D6] rounded-xl px-3 py-2" />
+                <input type="number" value={stopLossPrice} onChange={(e) => setStopLossPrice(e.target.value)} placeholder="Stop-Loss" className="bg-white border border-[#D8E1D6] rounded-xl px-3 py-2" />
+                <input type="number" value={takeProfitPrice} onChange={(e) => setTakeProfitPrice(e.target.value)} placeholder="Take-Profit" className="bg-white border border-[#D8E1D6] rounded-xl px-3 py-2" />
+              </div>
+              <div className="grid grid-cols-2 md:grid-cols-4 gap-3 text-xs">
+                <div className="flex rounded-xl border border-[#D8E1D6] p-1 bg-[#EDF3E9]">
+                  <button onClick={() => setSizingMode("risk")} className={`flex-1 rounded-lg px-2 py-1 font-bold ${sizingMode === "risk" ? "bg-white text-[#557B62]" : "text-[#718078]"}`}>Dle rizika</button>
+                  <button onClick={() => setSizingMode("amount")} className={`flex-1 rounded-lg px-2 py-1 font-bold ${sizingMode === "amount" ? "bg-white text-[#557B62]" : "text-[#718078]"}`}>Dle částky</button>
+                </div>
+                {sizingMode === "risk" ? (
+                  <label className="text-[#718078]">Riziko účtu %
+                    <input type="number" min="0.1" max="10" step="0.1" value={riskPct} onChange={(e) => setRiskPct(Number(e.target.value))} className="mt-1 w-full bg-white border border-[#D8E1D6] rounded-xl px-3 py-2 text-[#1F3028]" />
+                  </label>
+                ) : (
+                  <label className="text-[#718078]">Cílová hodnota
+                    <input type="number" min="50" step="50" value={targetAmountCzk} onChange={(e) => setTargetAmountCzk(e.target.value)} className="mt-1 w-full bg-white border border-[#D8E1D6] rounded-xl px-3 py-2 text-[#1F3028]" />
+                  </label>
+                )}
+                <button onClick={handleOpenTrade} disabled={!plan.isValid} className="bg-[#557B62] text-white font-bold rounded-xl px-3 py-2 disabled:opacity-40">
                   Otevřít ({plan.recommendedUnits} ks)
                 </button>
               </div>
               {plan.isValid && (
-                <div className="text-xs text-[#9BB0A5]">
-                  Pozice: <strong className="text-[#EAE2D3]">{plan.positionValueCzk} Kč</strong> · Max. ztráta: <strong className="text-[#D48C5E]">-{plan.potentialLossCzk} Kč</strong> · Cílový zisk: <strong className="text-[#7FB088]">+{plan.potentialProfitCzk} Kč</strong> · RRR <strong className="text-[#EAE2D3]">1:{plan.rrr}</strong>
+                <div className="text-xs text-[#718078]">
+                  Pozice: <strong className="text-[#1F3028]">{plan.positionValueCzk} Kč</strong> · Max. ztráta: <strong className="text-[#D48C5E]">-{plan.potentialLossCzk} Kč</strong> · Cílový zisk: <strong className="text-[#7FB088]">+{plan.potentialProfitCzk} Kč</strong> · RRR <strong className="text-[#1F3028]">1:{plan.rrr}</strong>
                 </div>
               )}
             </section>
 
-            <section className="bg-[#15201B] border border-[#24352D] rounded-2xl p-5 space-y-3">
-              <h3 className="font-bold">Otevřené pozice ({openTrades.length})</h3>
+            <section className="bg-[#FFFFFF] border border-[#D8E1D6] rounded-2xl p-5 space-y-3">
+              <div className="flex justify-between items-center">
+                <h3 className="font-bold">Otevřené pozice ({openTrades.length})</h3>
+                <button onClick={handleExportTrades} className="flex items-center gap-1 px-2.5 py-1 rounded-lg border border-[#D8E1D6] text-[#718078] text-xs">
+                  <Download size={14} /> CSV
+                </button>
+              </div>
               {openTrades.map((t) => (
-                <div key={t.id} className="bg-[#0D1310] border border-[#24352D] rounded-xl p-3.5 flex flex-wrap justify-between items-center gap-2 text-xs">
+                <div key={t.id} className="bg-[#F8FAF5] border border-[#D8E1D6] rounded-xl p-3.5 flex flex-wrap justify-between items-center gap-2 text-xs">
                   <div>
                     <strong>{t.ticker}</strong> ({t.direction}) · {t.quantity} ks · Vstup {t.entryPrice} · SL {t.stopLoss} · TP {t.takeProfit}
+                    <div className="mt-1 text-[#718078]">
+                      {livePrices[t.ticker]
+                        ? `Poslední cena ${livePrices[t.ticker].price} ${livePrices[t.ticker].currency} · Otevřený P&L ${tradePnlAtPrice(t, livePrices[t.ticker].price, livePrices[t.ticker].currency, fxRates).toLocaleString("cs-CZ")} Kč`
+                        : `Cena není dostupná${quoteErrors[t.ticker] ? ` (${quoteErrors[t.ticker]})` : ""}`}
+                      {livePrices[t.ticker]?.timestamp ? ` · k ${new Date((livePrices[t.ticker]?.timestamp ?? 0) * 1000).toLocaleString("cs-CZ")}` : ""}
+                    </div>
                   </div>
-                  <div className="flex gap-2">
-                    <button onClick={() => handleCloseTrade(t, t.takeProfit)} className="px-2.5 py-1 rounded bg-[#7FB088]/20 text-[#7FB088] font-bold">Zavřít TP</button>
-                    <button onClick={() => handleCloseTrade(t, t.stopLoss)} className="px-2.5 py-1 rounded bg-[#D48C5E]/20 text-[#D48C5E] font-bold">Zavřít SL</button>
+                  <div className="flex flex-wrap gap-2">
+                    <button onClick={() => handleCloseTrade(t, t.takeProfit)} className="px-2.5 py-1 rounded bg-[#DDEAD7] text-[#557B62] font-bold">Zavřít TP</button>
+                    <button onClick={() => handleCloseTrade(t, t.stopLoss)} className="px-2.5 py-1 rounded bg-[#F1DFCE] text-[#A66A48] font-bold">Zavřít SL</button>
+                    <input type="number" step="any" placeholder="Výstupní cena" value={exitPrices[t.id] ?? ""} onChange={(e) => setExitPrices((p) => ({ ...p, [t.id]: e.target.value }))} className="w-28 border border-[#D8E1D6] rounded px-2 py-1" />
+                    <button onClick={() => handleCloseTrade(t, Number(exitPrices[t.id]))} className="px-2.5 py-1 rounded bg-[#EDF3E9] text-[#55695E] font-bold">Zavřít ručně</button>
+                    <button onClick={() => setTrades((prev) => prev.filter((x) => x.id !== t.id))} className="px-2 py-1 rounded text-[#A66A48]" title="Smazat obchod"><Trash2 size={14} /></button>
                   </div>
                 </div>
               ))}
             </section>
 
-            <section className="bg-[#15201B] border border-[#24352D] rounded-2xl p-5 space-y-2">
+            <section className="bg-[#FFFFFF] border border-[#D8E1D6] rounded-2xl p-5 space-y-2">
               <h3 className="font-bold">Uzavřený deník ({closedTrades.length})</h3>
               {closedTrades.map((t) => (
-                <div key={t.id} className="py-2 border-b border-[#24352D] flex justify-between text-xs">
+                <div key={t.id} className="py-2 border-b border-[#D8E1D6] flex justify-between text-xs">
                   <span><strong>{t.name}</strong> ({getTradeRMultiple(t, t.pnlCzk, fxRates)}R)</span>
                   <span className={t.pnlCzk >= 0 ? "text-[#7FB088] font-bold" : "text-[#D48C5E] font-bold"}>
                     {t.pnlCzk >= 0 ? "+" : ""}{t.pnlCzk} Kč
